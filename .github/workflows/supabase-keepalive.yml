@@ -1,0 +1,42 @@
+
+name: Supabase Keep Alive
+
+on:
+  schedule:
+    - cron: "17 3,11,19 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  keepalive:
+    name: Check Supabase database
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Send read-only database request
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_ANON_KEY" ]; then
+            echo "Missing Supabase GitHub secrets."
+            exit 1
+          fi
+
+          echo "Checking Supabase database..."
+
+          status=$(curl --silent --show-error --output /dev/null \
+            --write-out "%{http_code}" \
+            --header "apikey: ${SUPABASE_ANON_KEY}" \
+            "${SUPABASE_URL%/}/rest/v1/vehicles?select=id&limit=1")
+
+          if [ "$status" -ge 200 ] && [ "$status" -lt 300 ]; then
+            echo "Supabase database responded successfully. HTTP $status"
+          else
+            echo "Supabase request failed. HTTP $status"
+            exit 1
+          fi
