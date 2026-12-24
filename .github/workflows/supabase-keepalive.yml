@@ -1,4 +1,20 @@
 
+name: Supabase Keep Alive
+
+on:
+  schedule:
+    - cron: "17 3,11,19 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  keepalive:
+    name: Check Supabase database
+    runs-on: ubuntu-latest
+
+    steps:
       - name: Check Supabase database
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
