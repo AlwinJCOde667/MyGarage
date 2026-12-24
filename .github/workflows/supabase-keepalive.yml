@@ -1,0 +1,44 @@
+
+name: Supabase Keep Alive
+
+on:
+  schedule:
+    - cron: "17 3,11,19 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  keepalive:
+    name: Check Supabase database
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check Supabase database
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          set -euo pipefail
+
+          response=$(mktemp)
+          trap 'rm -f "$response"' EXIT
+
+          status=$(curl --silent --show-error \
+            --output "$response" \
+            --write-out "%{http_code}" \
+            --request POST \
+            --header "apikey: ${SUPABASE_ANON_KEY}" \
+            --header "Content-Type: application/json" \
+            --data '{}' \
+            "${SUPABASE_URL%/}/rest/v1/rpc/mygarage_keepalive")
+
+          echo "HTTP status: $status"
+          echo "Response: $(cat "$response")"
+
+          if [ "$status" -ge 200 ] && [ "$status" -lt 300 ]; then
+            echo "Supabase keep-alive successful."
+          else
+            exit 1
+          fi

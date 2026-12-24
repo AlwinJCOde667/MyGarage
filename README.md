@@ -159,13 +159,12 @@
 
 ```mermaid
 flowchart TB
-    USER(["👤 User"])
-
+    USER(["User"])
     subgraph CLIENT["Client application"]
         UI["React 19 + Vite"]
         GARAGE["Vehicle dashboard"]
         DOCS["Document management"]
-        PDF["PDF.js / OCR"]
+        PDF["PDF.js / OCR processing"]
         MOBILE["Capacitor Android build"]
         UI --> GARAGE
         UI --> DOCS
@@ -174,14 +173,14 @@ flowchart TB
     end
 
     subgraph CLOUD["Supabase backend"]
-        AUTH["Auth"]
+        AUTH["Supabase Auth"]
         DB[("PostgreSQL")]
-        STORAGE["Storage"]
-        EDGE["Edge Functions"]
+        STORAGE["Supabase Storage"]
+        EDGE["Supabase Edge Functions"]
     end
 
     GMAIL["Gmail API"]
-    CF["Cloudflare hosting"]
+    CLOUDFLARE["Cloudflare hosting"]
 
     USER --> UI
     UI --> AUTH
@@ -189,7 +188,7 @@ flowchart TB
     UI <--> STORAGE
     DOCS --> EDGE
     EDGE <--> GMAIL
-    UI -. deployed on .-> CF
+    UI -. deployed on .-> CLOUDFLARE
 ```
 
 ### How a document flows through
