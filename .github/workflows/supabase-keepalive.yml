@@ -1,4 +1,20 @@
 
+name: Supabase Keep Alive
+
+on:
+  schedule:
+    - cron: "17 3,11,19 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  keepalive:
+    name: Check Supabase database
+    runs-on: ubuntu-latest
+
+    steps:
       - name: Diagnose Supabase connection
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
@@ -17,6 +33,7 @@
           printf '%s\n' "$SUPABASE_URL" | sed -E 's#https?://([^/]+).*#\1#'
 
           response=$(mktemp)
+          trap 'rm -f "$response"' EXIT
 
           status=$(curl --silent --show-error \
             --output "$response" \
@@ -27,7 +44,7 @@
           echo "HTTP status: $status"
           echo "Supabase response:"
           cat "$response"
-          rm -f "$response"
+          echo
 
           if [ "$status" -ge 200 ] && [ "$status" -lt 300 ]; then
             echo "Database connection successful."
