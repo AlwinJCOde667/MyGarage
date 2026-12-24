@@ -1967,6 +1967,59 @@ async function scanGmailDocuments() {
   }
 }
 
+async function toPdfBytes(data) {
+  if (!data) {
+    console.warn("toPdfBytes: empty/null data", data);
+    return null;
+  }
+
+  if (data instanceof ArrayBuffer) {
+    return data.byteLength ? new Uint8Array(data) : null;
+  }
+
+  if (ArrayBuffer.isView(data)) {
+    return data.byteLength
+      ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+      : null;
+  }
+
+  if (typeof Blob !== "undefined" && data instanceof Blob) {
+    if (data.size === 0) return null;
+    const buf = await data.arrayBuffer();
+    return buf.byteLength ? new Uint8Array(buf) : null;
+  }
+
+  if (typeof data === "string") {
+    if (data.startsWith("%PDF-")) {
+      return new TextEncoder().encode(data);
+    }
+    try {
+      const parsed = JSON.parse(data);
+      if (typeof parsed?.base64 === "string") {
+        return toPdfBytes({ base64: parsed.base64 });
+      }
+    } catch {
+      // Not JSON; fall through.
+    }
+    return null;
+  }
+
+  if (typeof data === "object" && typeof data.base64 === "string") {
+    const normalized = data.base64.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "=");
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes.length ? bytes : null;
+  }
+
+  console.warn("toPdfBytes: unrecognized data shape", {
+    type: typeof data,
+    ctor: data?.constructor?.name,
+    keys: typeof data === "object" ? Object.keys(data) : null,
+  });
+  return null;
+}
 async function reviewGmailAttachment(candidate, attachment) {
   const key = `${candidate.messageId}-${attachment.attachmentId}`;
   setGmailDownloading(key);
@@ -1982,7 +2035,7 @@ async function reviewGmailAttachment(candidate, attachment) {
           attachmentId: attachment.attachmentId,
           filename: attachment.filename,
         },
-      }
+responseType: "arraybuffer",      }
     );
     console.log(
   `PDF DOWNLOAD: ${attachment.filename} — ${(
@@ -1991,20 +2044,34 @@ async function reviewGmailAttachment(candidate, attachment) {
 );
 
     if (error) throw error;
-    if (!data?.success || !data?.base64) {
-      throw new Error(data?.error || "Could not download this PDF.");
-    }
+   const bytes = await toPdfBytes(data);
 
-    const binary = atob(data.base64);
-    const bytes = new Uint8Array(binary.length);
+if (!bytes || bytes.byteLength === 0) {
+  console.warn("DOWNLOAD PAYLOAD DEBUG:", {
+    filename: attachment.filename,
+    dataType: typeof data,
+    ctor: data?.constructor?.name,
+    byteLength: data?.byteLength ?? data?.size ?? null,
+  });
 
-    for (let i = 0; i < binary.length; i++) {
-      bytes[i] = binary.charCodeAt(i);
-    }
+  throw new Error("The download did not return a valid PDF file.");
+}
+const pdfSignature = new TextDecoder().decode(bytes.subarray(0, 5));
+if (pdfSignature !== "%PDF-") {
+  const responseText = new TextDecoder().decode(bytes);
+  let message = "The server returned an invalid PDF response.";
+  try {
+    const responseJson = JSON.parse(responseText);
+    message = responseJson.error || responseJson.message || message;
+  } catch {
+    // Keep generic message if not JSON.
+  }
+  throw new Error(message);
+}
 
     const file = new File(
       [bytes],
-      data.filename || attachment.filename,
+      attachment.filename,
       { type: "application/pdf" }
     );
 
@@ -2038,6 +2105,100 @@ async function saveGmailDocument(result) {
 
   const documentId = existingDocument?.id ?? Date.now().toString();
 
+  // A document can arrive through another email with a different filename,
+  // message ID, or PDF byte size. Those are not reliable document identities.
+  // Compare the vehicle/type record and the extracted certificate/policy dates
+  // and number instead. A renewed document with a new expiry/issue date or a
+  // different known number is still saved as a new version.
+  const normalizedNumber = (value) =>
+    String(value || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+
+  const sameDocumentIdentity = (prior) => {
+    if (!prior || !detected.expiry || String(prior.expiry || "") !== String(detected.expiry)) {
+      return false;
+    }
+
+    const priorNumber = normalizedNumber(prior.number);
+    const incomingNumber = normalizedNumber(detected.number);
+    if (priorNumber && incomingNumber && priorNumber !== incomingNumber) {
+      return false;
+    }
+
+    const priorIssue = String(prior.issue || "");
+    const incomingIssue = String(detected.issue || "");
+    if (priorIssue && incomingIssue && priorIssue !== incomingIssue) {
+      return false;
+    }
+
+    // If OCR missed one field, matching vehicle + type + expiry, with no
+    // conflicting known number/date, is a safe duplicate candidate.
+    return true;
+  };
+
+  if (existingDocument && sameDocumentIdentity(existingDocument)) {
+    // Backfill a number that an earlier OCR pass failed to extract.
+    if (!existingDocument.number && detected.number) {
+      const { error: backfillError } = await supabase
+        .from("documents")
+        .update({ number: detected.number })
+        .eq("user_id", currentUserId)
+        .eq("id", String(documentId));
+      if (backfillError) throw backfillError;
+      existingDocument.number = detected.number;
+      setDocuments((docs) => docs.map((doc) =>
+        String(doc.id) === String(documentId)
+          ? { ...doc, number: detected.number }
+          : doc
+      ));
+
+      const { data: oldHistory, error: oldHistoryError } = await supabase
+        .from("document_versions")
+        .select("id, number")
+        .eq("user_id", currentUserId)
+        .eq("document_id", String(documentId))
+        .eq("type", detected.type)
+        .eq("expiry", detected.expiry)
+        .is("number", null);
+      if (oldHistoryError) throw oldHistoryError;
+
+      for (const version of oldHistory || []) {
+        const { error: updateHistoryError } = await supabase
+          .from("document_versions")
+          .update({ number: detected.number })
+          .eq("user_id", currentUserId)
+          .eq("id", version.id);
+        if (updateHistoryError) throw updateHistoryError;
+      }
+    }
+    return { ...existingDocument, duplicate: true };
+  }
+
+  const { data: priorVersions, error: duplicateCheckError } = await supabase
+    .from("document_versions")
+    .select("id, number, issue, expiry")
+    .eq("user_id", currentUserId)
+    .eq("document_id", String(documentId))
+    .eq("type", detected.type)
+    .eq("expiry", detected.expiry);
+
+  if (duplicateCheckError) throw duplicateCheckError;
+
+  const matchingPriorVersion = (priorVersions || []).find(sameDocumentIdentity);
+
+  if (matchingPriorVersion) {
+    // If this re-scan extracts a certificate number that the old OCR missed,
+    // repair the existing history row instead of creating a duplicate version.
+    if (!matchingPriorVersion.number && detected.number) {
+      const { error: historyBackfillError } = await supabase
+        .from("document_versions")
+        .update({ number: detected.number })
+        .eq("user_id", currentUserId)
+        .eq("id", matchingPriorVersion.id);
+      if (historyBackfillError) throw historyBackfillError;
+    }
+    return { id: documentId, duplicate: true };
+  }
+
   const safeFileName = result.file.name.replace(
     /[^a-zA-Z0-9._-]/g,
     "_"
@@ -2047,8 +2208,8 @@ async function saveGmailDocument(result) {
     `${currentUserId}/${vehicleId}/${documentId}/` +
     `${Date.now()}-${safeFileName}`;
 
-  let uploadedPath = null;
-
+let uploadedPath = null;
+let versionRecorded = false;
   try {
     // Upload the PDF.
     const { error: uploadError } = await supabase.storage
@@ -2061,6 +2222,27 @@ async function saveGmailDocument(result) {
     if (uploadError) throw uploadError;
 
     uploadedPath = filePath;
+
+       // Record the new PDF version first.
+    const { error: versionError } = await supabase
+      .from("document_versions")
+      .insert({
+        user_id: currentUserId,
+        document_id: String(documentId),
+        type: detected.type,
+        number: detected.number || null,
+        issue: detected.issue || null,
+        expiry: detected.expiry,
+        file_path: filePath,
+        file_name: result.file.name,
+        file_mime_type: "application/pdf",
+        file_size: result.file.size,
+        source: "pdf_import",
+      });
+
+    if (versionError) throw versionError;
+
+    versionRecorded = true;
 
     // Update or create the main document record.
     const { error: documentError } = await supabase
@@ -2085,25 +2267,6 @@ async function saveGmailDocument(result) {
       );
 
     if (documentError) throw documentError;
-
-    // Record this PDF as a document version.
-    const { error: versionError } = await supabase
-      .from("document_versions")
-      .insert({
-        user_id: currentUserId,
-        document_id: String(documentId),
-        type: detected.type,
-        number: detected.number || null,
-        issue: detected.issue || null,
-        expiry: detected.expiry,
-        file_path: filePath,
-        file_name: result.file.name,
-        file_mime_type: "application/pdf",
-        file_size: result.file.size,
-        source: "pdf_import",
-      });
-
-    if (versionError) throw versionError;
 
     // Update the application immediately.
     const record = {
@@ -2137,16 +2300,34 @@ async function saveGmailDocument(result) {
 
     return record;
   } catch (error) {
+    // Remove the version record if the main document update failed.
+    if (versionRecorded) {
+      const { error: rollbackError } = await supabase
+        .from("document_versions")
+        .delete()
+        .eq("user_id", currentUserId)
+        .eq("document_id", String(documentId))
+        .eq("file_path", filePath);
+
+      if (rollbackError) {
+        console.error("Version rollback failed:", rollbackError);
+      }
+    }
+
+    // Remove the uploaded PDF.
     if (uploadedPath) {
-      await supabase.storage
+      const { error: cleanupError } = await supabase.storage
         .from("vehicle-documents")
         .remove([uploadedPath]);
+
+      if (cleanupError) {
+        console.error("PDF cleanup failed:", cleanupError);
+      }
     }
 
     throw error;
   }
 }
-
 
 
 async function automaticallyReviewGmail(candidates = gmailCandidates) {
@@ -2179,7 +2360,10 @@ async function automaticallyReviewGmail(candidates = gmailCandidates) {
 
     // Step 1: Download and analyse PDFs.
     for (const { candidate, attachment } of attachments) {
+      const attachmentStartTime = performance.now();
+      console.log(`GMAIL ATTACHMENT START: ${attachment.filename || "unnamed PDF"}`);
       try {
+        const downloadStartTime = performance.now();
         const { data, error } = await supabase.functions.invoke(
           "download-gmail-attachment",
           {
@@ -2188,25 +2372,47 @@ async function automaticallyReviewGmail(candidates = gmailCandidates) {
               attachmentId: attachment.attachmentId,
               filename: attachment.filename,
             },
+           responseType: "arraybuffer",
           }
         );
 
+        console.log(
+          `GMAIL DOWNLOAD: ${attachment.filename || "unnamed PDF"} — ${(
+            (performance.now() - downloadStartTime) / 1000
+          ).toFixed(2)} seconds`
+        );
         if (error) throw error;
 
-        if (!data?.success || !data?.base64) {
-          throw new Error(data?.error || "Download failed.");
-        }
+       const bytes = await toPdfBytes(data);
 
-        const binary = atob(data.base64);
-        const bytes = new Uint8Array(binary.length);
+if (!bytes || bytes.byteLength === 0) {
+  console.warn("DOWNLOAD PAYLOAD DEBUG:", {
+    filename: attachment.filename,
+    dataType: typeof data,
+    ctor: data?.constructor?.name,
+    byteLength: data?.byteLength ?? data?.size ?? null,
+  });
 
-        for (let i = 0; i < binary.length; i++) {
-          bytes[i] = binary.charCodeAt(i);
+  throw new Error("The download did not return a valid PDF file.");
+}
+
+
+        const pdfSignature = new TextDecoder().decode(bytes.subarray(0, 5));
+        if (pdfSignature !== "%PDF-") {
+          const responseText = new TextDecoder().decode(bytes);
+          let message = "The server returned an invalid PDF response.";
+          try {
+            const responseJson = JSON.parse(responseText);
+            message = responseJson.error || responseJson.message || message;
+          } catch {
+            // Keep the generic message if the response is not JSON.
+          }
+          throw new Error(message);
         }
 
         const file = new File(
           [bytes],
-          data.filename || attachment.filename,
+          attachment.filename,
           { type: "application/pdf" }
         );
 
@@ -2219,7 +2425,8 @@ async function automaticallyReviewGmail(candidates = gmailCandidates) {
 
 const extractedText = await extractPdfTextWithOCR(
   bytes,
-  getGmailOcrWorker
+  getGmailOcrWorker,
+  file.name
 );
 
 console.log(
@@ -2266,9 +2473,12 @@ console.log(
         } else if (detected.matchStatus === "ambiguous") {
           status = "needs-review";
           reason = "Multiple possible vehicle matches found.";
-        } else if (detected.matchStatus === "name") {
-          status = "needs-review";
-          reason = "Vehicle identified by name only. Registration could not be verified.";
+        } else if (detected.matchStatus === "name" && detected.vehicleId) {
+          // The detector only returns "name" when exactly one saved vehicle
+          // matches a recognised vehicle-name hint. Accept that unique match
+          // when the document type is supported; ambiguous matches remain review-only.
+          status = "matched";
+          reason = "Supported document matched to one uniquely identified vehicle by name.";
         }
 
         results.push({
@@ -2291,6 +2501,12 @@ console.log(
           detected,
         });
       } catch (error) {
+        console.error(
+          `GMAIL ATTACHMENT FAILED: ${attachment.filename || "unnamed PDF"} — ${(
+            (performance.now() - attachmentStartTime) / 1000
+          ).toFixed(2)} seconds`,
+          error
+        );
         results.push({
           messageId: candidate.messageId,
           attachmentId: attachment.attachmentId,
@@ -2330,10 +2546,21 @@ console.log(
       }
 
       try {
-        await saveGmailDocument(result);
+        const saveStartTime = performance.now();
+        const savedDocument = await saveGmailDocument(result);
+        console.log(
+          `GMAIL SAVE: ${result.filename} — ${(
+            (performance.now() - saveStartTime) / 1000
+          ).toFixed(2)} seconds`
+        );
 
-        result.status = "saved";
-        result.reason = "Automatically saved to MyGarage.";
+        if (savedDocument?.duplicate) {
+          result.status = "duplicate";
+          result.reason = "This document has already been imported. Duplicate skipped.";
+        } else {
+          result.status = "saved";
+          result.reason = "Automatically saved to MyGarage.";
+        }
       } catch (error) {
         console.error("Gmail document save failed:", error);
 
@@ -2638,7 +2865,7 @@ const isInsurance =
   // Extract the registration number from the complete OCR text.
   // OCR may place the value below the table headings.
   const registrationPattern =
-    /\b[A-Z]{2}\s*[0-9OQD]{1,2}\s*[A-Z]{1,3}\s*[0-9DOQ]{3,4}\b/g;
+    /\b[A-Z]{2}[\s-]*[0-9OQD]{1,2}[\s-]*[A-Z]{1,3}[\s-]*[0-9DOQ]{3,4}\b/g;
 
   const registrationCandidates = [
   ...(upper.match(registrationPattern) || []),
@@ -2731,9 +2958,19 @@ console.log("GARAGE VEHICLE MATCH DEBUG:", {
       /\bPOLICY\s*(?:NO\.?|NUMBER)\s*[:#-]?\s*([A-Z0-9/-]+)/
     )?.[1] || "";
 
+  // Kerala Parivahan PUC PDFs commonly label the identifier as
+  // "Certificate SL. No." rather than "Certificate No.". PDF text extraction
+  // can also insert extra spaces/newlines between label fragments, so match
+  // whitespace flexibly and support SL / serial / certificate variants.
   const certificateNumber =
     upper.match(
-      /\bCERTIFICATE\s*(?:(?:SERIAL|SR)\s*)?(?:NO\.?|NUMBER)\s*[:#-]?\s*([A-Z0-9/-]+)/
+      /\b(?:PUC\s*)?(?:CERTIFICATE|CERT\.?|POLLUTION\s+CERTIFICATE)\s*(?:(?:SL|SERIAL|SR)\s*\.?\s*)?(?:NO\.?|NUMBER|ID)\s*[:#-]?\s*([A-Z0-9][A-Z0-9/-]{2,})/
+    )?.[1] ||
+    upper.match(
+      /\b(?:PUC|CERT(?:IFICATE)?)\s*(?:NO\.?|NUMBER|ID)\s*[:#-]?\s*([A-Z0-9][A-Z0-9/-]{2,})/
+    )?.[1] ||
+    upper.match(
+      /\bSERIAL\s*(?:NO\.?|NUMBER)\s*[:#-]?\s*([A-Z0-9][A-Z0-9/-]{2,})/
     )?.[1] || "";
 
   const insurancePeriod = upper.match(
@@ -2772,58 +3009,201 @@ console.log("GARAGE VEHICLE MATCH DEBUG:", {
 
 
 
-async function extractPdfTextWithOCR(pdfData, getOcrWorker) {
-  const pdf = await pdfjsLib.getDocument({
+async function extractPdfTextWithOCR(pdfData, getOcrWorker, fileName = "") {
+  const loadingTask = pdfjsLib.getDocument({
     data: new Uint8Array(pdfData),
-  }).promise;
+  });
 
+  let pdf = null;
   let extractedText = "";
+  let ocrText = "";
+  let passwordRequired = false;
+  let rejectPasswordRequest;
 
-  for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
-    const page = await pdf.getPage(pageNumber);
-    const content = await page.getTextContent();
+  // PDF.js pauses its loading promise when it requests a password. Destroying
+  // the task alone is not a reliable way to release that promise in every
+  // PDF.js build, so race it against an explicit rejection from onPassword.
+  const passwordRequest = new Promise((_, reject) => {
+    rejectPasswordRequest = reject;
+  });
 
-    extractedText +=
-      content.items.map((item) => item.str || "").join(" ") + "\n";
-  }
+  loadingTask.onPassword = () => {
+    passwordRequired = true;
+    const passwordError = new Error(
+      "Password-protected PDF. Skipped because no password was provided."
+    );
+    passwordError.code = "PDF_PASSWORD_REQUIRED";
+    rejectPasswordRequest(passwordError);
+    void loadingTask.destroy().catch(() => {});
+  };
 
-  const hasRegistration =
+  const normalizedFileName = String(fileName || "").toUpperCase();
+  const filenameHasRegistration =
     /\b[A-Z]{2}\s*-?\s*\d{1,2}\s*-?\s*[A-Z]{1,3}\s*-?\s*\d{1,4}\b/i.test(
-      extractedText
+      String(fileName || "")
     );
 
-  if (extractedText.trim().length >= 80 && hasRegistration) {
-    return extractedText;
-  }
+  const hasVehicleName = (value) =>
+    /THUNDERBIRD|ROYAL\s*ENFIELD|\bACTIVA\b|\bDIO\b|A\s*-?\s*STAR|\bAMAZE\b/i.test(
+      value
+    );
 
-  const worker = await getOcrWorker();
-  let ocrText = "";
+  const hasDocumentClue = (value) =>
+    /INSURANCE|\bPOLICY\b|POLLUTION|\bPUC\b|CERTIFICATE OF REGISTRATION|REGISTRATION CERTIFICATE|CERTIFICATE OF FITNESS|DRIVING LICEN[CS]E|MOTOR VEHICLE TAX|TRANSPORT PERMIT/i.test(
+      value
+    );
 
-  for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
-    const page = await pdf.getPage(pageNumber);
-    const viewport = page.getViewport({ scale: 2 });
+  const hasDate = (value) =>
+    /\b\d{2}[/-]\d{2}[/-]\d{4}\b/.test(value);
 
-    const canvas = document.createElement("canvas");
-    const context = canvas.getContext("2d");
+  const hasRegistration = (value) =>
+    /\b[A-Z]{2}\s*-?\s*[0-9OQD]{1,2}\s*-?\s*[A-Z]{1,3}\s*-?\s*[0-9DOQ]{3,4}\b/i.test(
+      value
+    );
 
-    canvas.width = Math.ceil(viewport.width);
-    canvas.height = Math.ceil(viewport.height);
+  const filenameHasDocumentClue = hasDocumentClue(normalizedFileName);
+  const filenameHasVehicleName = hasVehicleName(normalizedFileName);
+  const filenameLooksUnrelated =
+    /\b(ASSIGNMENT|LECTURE|CLASS\s*NOTES|STUDY\s*NOTES|SYLLABUS|QUESTION\s*PAPER|LAB\s*RECORD|PRACTICAL\s*RECORD|COURSE\s*MATERIAL)\b/i.test(
+      normalizedFileName
+    ) &&
+    !filenameHasRegistration &&
+    !filenameHasVehicleName &&
+    !filenameHasDocumentClue;
 
+  try {
+    pdf = await Promise.race([loadingTask.promise, passwordRequest]);
+
+    // Extract the selectable text first. Stop early when the document already
+    // contains enough information to identify a vehicle document.
+    for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
+      const page = await pdf.getPage(pageNumber);
+      try {
+        const content = await page.getTextContent();
+        extractedText +=
+          content.items.map((item) => item.str || "").join(" ") + "\n";
+      } finally {
+        page.cleanup?.();
+      }
+
+      const enoughText = extractedText.trim().length >= 80;
+      const hasIdentity =
+        hasRegistration(extractedText) ||
+        filenameHasRegistration ||
+        hasVehicleName(extractedText) ||
+        filenameHasVehicleName;
+
+      if (
+        enoughText &&
+        hasIdentity &&
+        (hasDate(extractedText) || hasDocumentClue(extractedText) || filenameHasDocumentClue)
+      ) {
+        return extractedText;
+      }
+    }
+
+    const readableText = extractedText.trim();
+    const hasVehicleIdentityInFilename =
+      filenameHasRegistration || filenameHasVehicleName;
+    const hasVehicleIdentityInText =
+      hasRegistration(readableText) || hasVehicleName(readableText);
+    const hasAnyVehicleClue =
+      hasDocumentClue(readableText) ||
+      filenameHasDocumentClue ||
+      hasVehicleIdentityInFilename ||
+      hasVehicleIdentityInText;
+
+    // A readable, ordinary text PDF with no vehicle-document indicators does
+    // not need OCR. The lower threshold catches short assignments as well.
+    if (
+      readableText.length >= 120 &&
+      !hasAnyVehicleClue
+    ) {
+      return readableText;
+    }
+
+    // Explicitly named academic/course PDFs are not vehicle documents. Do not
+    // spend minutes OCR-ing every page of them.
+    if (filenameLooksUnrelated && !hasAnyVehicleClue) {
+      return readableText;
+    }
+
+    // OCR only the first few pages when the text layer gives no indication
+    // that this is a vehicle document. Vehicle certificates normally expose
+    // their document type and vehicle identity on the first pages. If the
+    // filename/text already points to a vehicle document, scan all pages.
+    const worker = await getOcrWorker();
+    const hasVehicleHintBeforeOCR = hasAnyVehicleClue;
+    const maxOcrPages = hasVehicleHintBeforeOCR
+      ? pdf.numPages
+      : Math.min(pdf.numPages, 3);
+
+    for (let pageNumber = 1; pageNumber <= maxOcrPages; pageNumber++) {
+      const page = await pdf.getPage(pageNumber);
+      const viewport = page.getViewport({ scale: 1.5 });
+      const canvas = document.createElement("canvas");
+      const context = canvas.getContext("2d", { willReadFrequently: true });
+
+      canvas.width = Math.ceil(viewport.width);
+      canvas.height = Math.ceil(viewport.height);
+
+      try {
+        await page.render({ canvasContext: context, viewport }).promise;
+        const result = await worker.recognize(canvas);
+        ocrText += `${result.data.text || ""}\n`;
+
+        const combinedText = `${extractedText}\n${ocrText}`;
+        const hasIdentity =
+          hasRegistration(combinedText) ||
+          filenameHasRegistration ||
+          hasVehicleName(combinedText) ||
+          filenameHasVehicleName;
+        const hasDocumentEvidence =
+          hasDocumentClue(combinedText) || filenameHasDocumentClue;
+
+        if (hasIdentity && hasDate(combinedText) && hasDocumentEvidence) {
+          break;
+        }
+
+        // If this was an unknown scanned PDF and the first two OCR pages
+        // contain no vehicle/document indicators, stop instead of OCR-ing a
+        // potentially very large unrelated PDF.
+        if (
+          !hasVehicleHintBeforeOCR &&
+          pageNumber >= 2 &&
+          !hasIdentity &&
+          !hasDocumentEvidence
+        ) {
+          break;
+        }
+      } finally {
+        canvas.width = 0;
+        canvas.height = 0;
+        page.cleanup?.();
+      }
+    }
+
+    return ocrText.trim()
+      ? `${extractedText}\n${ocrText}`.trim()
+      : extractedText;
+  } catch (error) {
+    if (passwordRequired) {
+      const passwordError = new Error(
+        "Password-protected PDF. Skipped because no password was provided."
+      );
+      passwordError.code = "PDF_PASSWORD_REQUIRED";
+      throw passwordError;
+    }
+    throw error;
+  } finally {
+    // PDF.js exposes destroy() on the loading task, not on the resolved PDF
+    // document in the version used by this app.
     try {
-      await page.render({
-        canvasContext: context,
-        viewport,
-      }).promise;
-
-      const result = await worker.recognize(canvas);
-      ocrText += result.data.text + "\n";
-    } finally {
-      canvas.width = 0;
-      canvas.height = 0;
+      await loadingTask.destroy();
+    } catch (destroyError) {
+      console.warn("PDF loading-task cleanup warning:", destroyError);
     }
   }
-
-  return ocrText.trim() ? ocrText : extractedText;
 }
 
 
@@ -2944,6 +3324,21 @@ if (documentError) throw documentError;
         });
 
       if (versionError) throw versionError;
+
+      // If an earlier import saved this same document version without its
+      // certificate/policy number, backfill the blank history entries now.
+      if (form.number) {
+        const { error: historyBackfillError } = await supabase
+          .from("document_versions")
+          .update({ number: form.number })
+          .eq("user_id", currentUserId)
+          .eq("document_id", String(documentId))
+          .eq("type", form.type)
+          .eq("expiry", form.expiry)
+          .is("number", null);
+
+        if (historyBackfillError) throw historyBackfillError;
+      }
     }
 
     const record = {
@@ -3725,5 +4120,4 @@ function Stat({ label, value, note, icon }) {
 function Status({ value, cls = "warning" }) {
   return <span className={`status ${cls}`}>{value}</span>;
 }
-
 export default App;
